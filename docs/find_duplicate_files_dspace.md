@@ -52,10 +52,9 @@ API, at `https://<host>/server/api`.
 python find_duplicate_files_dspace.py dspace_metadata.csv
 
 # Checksum mode: compare file contents through the DSpace API
-export DSPACE_PASSWORD='...'
 python find_duplicate_files_dspace.py dspace_metadata.csv --checksum \
     --api-root https://researchrepository.universityofgalway.ie/server/api \
-    --username me@example.org \
+    --username me@example.org --password '...' \
     --details-csv duplicate_details.csv
 ```
 
@@ -142,9 +141,12 @@ Restricted or embargoed files may be hidden or return HTTP 401 or 403 unless
 you log in. The script uses the same DSpace 7 login flow as `core.py`: CSRF
 token, `authn/login`, then `authn/status`.
 
-The password is never given on the command line, where other users of the
-machine could see it. It is read from an environment variable
-(`DSPACE_PASSWORD` by default), and if that is not set the script asks for it.
+Give the password with `--password`. If you leave it out, the script asks for
+it when the run starts, without showing what you type.
+
+A password given on the command line is saved in your shell history and, on a
+shared machine, can be seen by other users while the script runs. Leave out
+`--password` and type it at the prompt if that is a concern.
 
 Use `--skip-login` to query anonymously.
 
@@ -261,7 +263,7 @@ redirected to a file on its own.
 | `--checksum` | off | Compare checksums through the DSpace API instead of filenames. |
 | `--api-root URL` | `$DSPACE_API_ROOT` | REST API root, e.g. `https://researchrepository.universityofgalway.ie/server/api`. Required with `--checksum`. |
 | `--username USER` | `$DSPACE_USERNAME` | DSpace login e-mail. Required with `--checksum` unless `--skip-login` is given. |
-| `--password-env NAME` | `DSPACE_PASSWORD` | Environment variable holding the password. If it is not set, the script asks for the password. |
+| `--password PASS` | *(prompted for)* | DSpace password. If not given, the script asks for it. |
 | `--skip-login` | off | Query anonymously. Restricted files may be hidden or fail. |
 | `--details-csv FILE` | *(none)* | Also write one row per set of identical files. |
 | `--page-size N` | `100` | Results per page when listing bundles and bitstreams. |
@@ -293,13 +295,14 @@ Command-line options take precedence.
 |---|---|
 | `DSPACE_API_ROOT` | `--api-root` |
 | `DSPACE_USERNAME` | `--username` |
-| `DSPACE_PASSWORD` | The password (or the variable named by `--password-env`) |
+
+The password is not read from the environment; give it with `--password` or
+at the prompt.
 
 ```bash
 export DSPACE_API_ROOT=https://researchrepository.universityofgalway.ie/server/api
 export DSPACE_USERNAME=me@example.org
-export DSPACE_PASSWORD='...'
-python find_duplicate_files_dspace.py dspace_metadata.csv --checksum
+python find_duplicate_files_dspace.py dspace_metadata.csv --checksum --password '...'
 ```
 
 ---
@@ -327,7 +330,12 @@ python find_duplicate_files_dspace.py items.csv --handle-base https://hdl.handle
 # Checksum check, logged in, with a details CSV for the cleanup
 python find_duplicate_files_dspace.py items.csv --checksum \
     --api-root https://researchrepository.universityofgalway.ie/server/api \
-    --username me@example.org --details-csv duplicate_details.csv
+    --username me@example.org --password '...' --details-csv duplicate_details.csv
+
+# The same, typing the password at the prompt instead
+python find_duplicate_files_dspace.py items.csv --checksum \
+    --api-root https://researchrepository.universityofgalway.ie/server/api \
+    --username me@example.org
 
 # Checksum check without logging in (public files only)
 python find_duplicate_files_dspace.py items.csv --checksum --skip-login \
@@ -335,10 +343,6 @@ python find_duplicate_files_dspace.py items.csv --checksum --skip-login \
 
 # Gentler on the server: half a second between requests
 python find_duplicate_files_dspace.py items.csv --checksum --request-delay 0.5
-
-# Password kept in a differently named variable
-export REPO_PW='...'
-python find_duplicate_files_dspace.py items.csv --checksum --password-env REPO_PW
 ```
 
 ---

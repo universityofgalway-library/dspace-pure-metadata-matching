@@ -33,10 +33,10 @@ Usage:
     python find_duplicate_files_dspace.py dump.csv -o duplicates.txt
     python find_duplicate_files_dspace.py dump.csv --handle-base https://hdl.handle.net/
 
-    # Checksum mode (password from $DSPACE_PASSWORD, or prompted for)
+    # Checksum mode (omit --password to be prompted for it)
     python find_duplicate_files_dspace.py dump.csv --checksum \\
         --api-root https://repo.example.org/server/api \\
-        --username admin@example.org \\
+        --username admin@example.org --password '...' \\
         --details-csv duplicate_details.csv
 """
 
@@ -286,7 +286,7 @@ def _retry_after_seconds(resp) -> Optional[float]:
 def run_checksum_check(args: argparse.Namespace, candidates: list[Candidate], base: str) -> int:
     password = ""
     if not args.skip_login:
-        password = os.environ.get(args.password_env, "")
+        password = args.password or ""
         if not password:
             password = getpass.getpass(f"DSpace password for {args.username}: ")
 
@@ -396,9 +396,9 @@ def run_checksum_check(args: argparse.Namespace, candidates: list[Candidate], ba
     print(f"PDF bitstreams inspected            : {bitstreams_seen}")
     if missing_checksum:
         print(f"Bitstreams without a checksum       : {missing_checksum}")
-    print(f"Problematic records (dup content)   : {len(problem_links)}")
-    print(f"  copies all share one filename     : {same_name_dup_records}")
-    print(f"  copies under different filenames  : {renamed_dup_records}")
+    print(f"Problematic records (duplicate content)   : {len(problem_links)}")
+    print(f"  - copies all share one filename     : {same_name_dup_records}")
+    print(f"  - copies under different filenames  : {renamed_dup_records}")
     print(f"Surplus duplicate bitstreams        : {surplus}")
     print(f"Same filename but different content : {name_only_dup_records}")
     if not_found or errors:
@@ -442,9 +442,8 @@ def parse_args() -> argparse.Namespace:
                           "(default: $DSPACE_API_ROOT)")
     api.add_argument("--username", default=os.environ.get("DSPACE_USERNAME"),
                      help="DSpace login e-mail (default: $DSPACE_USERNAME)")
-    api.add_argument("--password-env", default="DSPACE_PASSWORD",
-                     help="Environment variable holding the password; prompted for if unset "
-                          "(default: DSPACE_PASSWORD)")
+    api.add_argument("--password",
+                     help="DSpace password; prompted for if not given")
     api.add_argument("--skip-login", action="store_true",
                      help="Query anonymously (restricted bitstreams will fail or be hidden)")
     api.add_argument("--details-csv", type=Path,
@@ -546,7 +545,7 @@ def main() -> int:
     print(f"Records with more than one file     : {records_with_multiple_files}")
     print(f"Total files listed                  : {total_files}")
     print("-" * 60)
-    print(f"Records with dup filenames (CSV)    : {len(problem_handles)}")
+    print(f"Records with duplicate filenames (CSV)    : {len(problem_handles)}")
     print(f"Surplus duplicate file entries      : {extra_copies}")
     if records_with_files:
         pct = 100 * len(problem_handles) / records_with_files
