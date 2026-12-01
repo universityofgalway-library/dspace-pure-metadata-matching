@@ -239,14 +239,27 @@ LANG_MAP = {
     "alb": "sq_AL",
 }
 
-LICENSE_MAP = {
-    "CC BY-NC-ND":       "cc_by_nc_nd",
-    "CC BY":             "cc_by",
-    "CC BY-SA":          "cc_by_sa",
-    "CC BY-NC":          "cc_by_nc",
-    "CC BY-NC-SA":       "cc_by_nc_sa",
-    "Public Domain":     "public_domain",
-    "All rights reserved": "all_rights_reserved",
+# --- LICENCES ---
+# DSpace columns holding the item's licence, in order of preference. Every
+# column is read; the first value that maps to a Pure licence is used. Missing
+# columns are simply empty. If all of them are empty, the licence is skipped:
+# Pure's existing licenseType is left as it is (nothing is set on new records).
+DSPACE_LICENSE_FIELDS = ("dc.rights", "dc.rights.license", "dc.rights.uri")
+
+PURE_LICENSE_URI_PREFIX = "/dk/atira/pure/core/document/licenses/"
+# Pure licence classifications (code -> en_IE term).
+PURE_LICENSE_TERMS = {
+    "cc_by": "CC BY",
+    "cc_by_nc": "CC BY-NC",
+    "cc_by_nd": "CC BY-ND",
+    "cc_by_sa": "CC BY-SA",
+    "cc_by_nc_nd": "CC BY-NC-ND",
+    "cc_by_nc_sa": "CC BY-NC-SA",
+    "cc_public_domain": "CC0",
+    "gnu_gpl": "GNU GPL",
+    "gnu_lgpl": "GNU LGPL",
+    "other": "Other",
+    "unspecified": "Unspecified",
 }
 
 if not API_KEY:
@@ -268,6 +281,9 @@ _unmatched_publishers = []
 _unmatched_journals = []
 _dspace_uuid_mismatches = []
 _publisher_doi_conflicts = []
+# DSpace licence values that couldn't be mapped to a Pure licence, or that
+# disagree with each other (license_issues CSV).
+_license_issues = []
 # Pure records matched (and updated) by a DSpace row in THIS run: Pure UUID ->
 # info about that row. A later row is never allowed to update the same record
 # again -- the double match is reported instead (double_matches CSV).
@@ -1792,9 +1808,11 @@ def choose_repository_doi_ev(existing_evs, dspace_item_row, dspace_item_uuid, re
       repository DOI is kept, unless the CSV shows it belongs to another
       DSpace item; if several remain, the first is kept and a manual-review
       warning is printed.
-    The result always gets the repository metadata (Open / CC BY / Author
-    accepted manuscript, or Embargoed + period) from the item's embargo --
-    when the item isn't in the CSV, the metadata is left as Pure has it.
+    The result always gets the repository metadata (Open or Embargoed +
+    period from the item's embargo, the item's own licence mapped to Pure,
+    Author accepted manuscript) -- when the item isn't in the CSV, the
+    metadata is left as Pure has it; when its licence field is empty or not
+    recognised, the licence is left as Pure has it.
     Returns the electronic version, or None.
     """
     repo_evs = [dict(ev) for ev in (existing_evs or []) if is_repository_doi_ev(ev)]
@@ -1820,7 +1838,8 @@ def choose_repository_doi_ev(existing_evs, dspace_item_row, dspace_item_uuid, re
         chosen["doi"] = normalize_doi(chosen["doi"])
     if dspace_item_row:
         _, embargo_active, _, embargo_period = resolve_embargo_and_access(dspace_item_row)
-        apply_repository_access_license_version(chosen, embargo_active, embargo_period)
+        license_uri, _ = resolve_dspace_license(dspace_item_row)
+        apply_repository_access_license_version(chosen, embargo_active, embargo_period, license_uri)
     return chosen
 
 
@@ -2534,11 +2553,14 @@ def ensure_default_access_type(ev):
     return ev
 
 
-def apply_repository_access_license_version(ev, embargo_active, embargo_period):
+def apply_repository_access_license_version(ev, embargo_active, embargo_period, license_uri=None):
     """
     Apply the repository's standard electronic-version metadata: access is
-    open unless an active embargo says otherwise, licence is always CC BY,
-    and version type is always "Author accepted manuscript". Used for both
+    open unless an active embargo says otherwise, licence is the DSpace
+    item's own licence mapped to Pure (license_uri, from
+    resolve_dspace_license) -- when it is None (licence field empty or not
+    recognised) licenseType is left exactly as it is --, and version type is
+    always "Author accepted manuscript". Used for both
     the repository DoiElectronicVersion (10.13025) and any FileElectronicVersion
     on a DSpace-linked record -- both are, by definition, sourced from the
     institutional repository, so both get identical treatment.
@@ -2554,7 +2576,8 @@ def apply_repository_access_license_version(ev, embargo_active, embargo_period):
     else:
         ev["accessType"] = {"uri": "/dk/atira/pure/core/openaccesspermission/open"}
         ev.pop("embargoPeriod", None)
-    ev["licenseType"] = {"uri": "/dk/atira/pure/core/document/licenses/cc_by"}
+    if license_uri:
+        ev["licenseType"] = {"uri": license_uri}
     ev["versionType"] = {
         "uri": "/dk/atira/pure/researchoutput/electronicversion/versiontype/authorsversion"
     }
@@ -2575,13 +2598,135 @@ def record_has_dspace_link(pure_record, dspace_row):
     return bool(dspace_row.get("uuid", "").strip())
 
 
+# Separators between several licence values in one DSpace cell ("||" is
+# DSpace's own multi-value separator in CSV exports).
+_LICENSE_VALUE_SEPARATOR = re.compile(r"\|\||;|\n")
+
+
+def map_license_to_pure_code(value):
+    """
+    Map ONE DSpace licence value to a Pure licence code (a PURE_LICENSE_TERMS
+    key), or None if it isn't recognised. Version numbers and jurisdictions
+    ("4.0", "3.0 IE", "Ireland", "International", "Universal") are dropped,
+    since Pure has one classification per licence. Accepted forms:
+      - short:  "CC BY-NC-ND 3.0 IE", "CC BY", "CC0", "CC0 1.0 Universal"
+      - long:   "Attribution-NonCommercial-NoDerivs 3.0 Ireland",
+                "Attribution 4.0 International (CC BY 4.0)"
+      - URL:    "https://creativecommons.org/licenses/by-nc/4.0/",
+                ".../publicdomain/zero/1.0/"
+      - GNU GPL / LGPL
+    A plain "by" without any Creative Commons marker ("cc", "creativecommons"
+    or "attribution") is not treated as a licence ("Copyright held by ...").
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = unicodedata.normalize("NFKC", html.unescape(value)).lower()
+    s = re.sub(r"non[\s_-]+commercial", "noncommercial", s)
+    s = re.sub(r"no[\s_-]+deriv", "noderiv", s)
+    s = re.sub(r"share[\s_-]+alike", "sharealike", s)
+    s = re.sub(r"creative[\s_-]+commons", "creativecommons", s)
+    tokens = re.findall(r"[a-z0-9]+", s)
+    token_set = set(tokens)
+
+    # Public domain / CC0
+    if "cc0" in token_set or "publicdomain" in token_set or re.search(r"\bpublic\s*domain\b", s):
+        return "cc_public_domain"
+
+    # GNU licences
+    if "lgpl" in token_set or ("lesser" in token_set and ("gpl" in token_set or "gnu" in token_set)):
+        return "gnu_lgpl"
+    if "gpl" in token_set or ("gnu" in token_set and "general" in token_set and "public" in token_set):
+        return "gnu_gpl"
+
+    # Creative Commons BY family
+    is_cc = bool(token_set & {"cc", "creativecommons", "attribution"})
+    has_by = bool(token_set & {"by", "attribution"})
+    if not (is_cc and has_by):
+        return None
+    nc = bool(token_set & {"nc", "noncommercial"})
+    nd = "nd" in token_set or any(t.startswith("noderiv") for t in tokens)
+    sa = bool(token_set & {"sa", "sharealike"})
+    if nd and sa:
+        return None  # not a real CC licence
+    return "_".join(["cc", "by"] + (["nc"] if nc else []) + (["nd"] if nd else []) + (["sa"] if sa else []))
+
+
+def resolve_dspace_license(dspace_row):
+    """
+    The Pure licence URI for a DSpace item, from DSPACE_LICENSE_FIELDS.
+
+    Returns (license_uri, info):
+      license_uri  Pure licence URI, or None when the fields are empty or no
+                   value is recognised (the licence is then not written).
+      info         {"values": every non-empty value found,
+                    "unrecognised": values that map to no Pure licence,
+                    "conflicting": distinct Pure codes when the values disagree
+                                   (the first one is used)}
+    """
+    values = []
+    for field in DSPACE_LICENSE_FIELDS:
+        for piece in _LICENSE_VALUE_SEPARATOR.split((dspace_row or {}).get(field) or ""):
+            piece = piece.strip()
+            if piece and piece not in values:
+                values.append(piece)
+    codes, unrecognised = [], []
+    for v in values:
+        code = map_license_to_pure_code(v)
+        if code:
+            if code not in codes:
+                codes.append(code)
+        else:
+            unrecognised.append(v)
+    info = {"values": values, "unrecognised": unrecognised,
+            "conflicting": codes if len(codes) > 1 else []}
+    if not codes:
+        return None, info
+    return f"{PURE_LICENSE_URI_PREFIX}{codes[0]}", info
+
+
 def resolve_license_uri(rights_str):
     """
-    Map a dc.rights string to a Pure license URI.
-    Falls back to CC BY-NC-ND if the value is absent or unrecognised.
+    Map a single licence string to a Pure licence URI, or None if it is empty
+    or not recognised (kept for compatibility; see map_license_to_pure_code).
     """
-    key = LICENSE_MAP.get(rights_str.strip(), "cc_by_nc_nd") if rights_str else "cc_by_nc_nd"
-    return f"/dk/atira/pure/core/document/licenses/{key}"
+    code = map_license_to_pure_code(rights_str)
+    return f"{PURE_LICENSE_URI_PREFIX}{code}" if code else None
+
+
+def report_dspace_license(dspace_row, log_entry=None, pure_uuid=None):
+    """
+    Log what happens to a DSpace item's licence (once per processed row):
+    the Pure licence used goes in log_entry["license"]; values that can't be
+    mapped, or that disagree, are printed and listed in the
+    license_issues CSV. Empty licence fields are skipped silently.
+    """
+    license_uri, info = resolve_dspace_license(dspace_row)
+    if not info["values"]:
+        return license_uri
+    handles = extract_handles_from_uri(dspace_row.get("dc.identifier.uri", ""))
+    base = {
+        "dspace_uuid": (dspace_row.get("uuid") or "").strip(),
+        "handle": handles[0] if handles else None,
+        "title": dspace_row.get("dc.title", ""),
+        "license_values": " || ".join(info["values"]),
+        "pure_uuid": pure_uuid,
+    }
+    if license_uri:
+        code = license_uri.rsplit("/", 1)[-1]
+        if log_entry is not None:
+            log_entry["license"] = PURE_LICENSE_TERMS.get(code, code)
+        if info["conflicting"]:
+            terms = [PURE_LICENSE_TERMS.get(c, c) for c in info["conflicting"]]
+            print(f"  ⚠️ DSpace licence values disagree ({terms}) — using the first: {terms[0]}")
+            _license_issues.append(dict(base, pure_license=terms[0],
+                                        issue=f"conflicting licence values {terms}; first used"))
+    else:
+        print(f"  ⚠️ DSpace licence not recognised — licence not written: {info['values']}")
+        if log_entry is not None:
+            log_entry["licenseUnmapped"] = info["values"]
+        _license_issues.append(dict(base, pure_license="",
+                                    issue="not recognised; licence left as it is in Pure (not set on new records)"))
+    return license_uri
 
 
 def resolve_embargo_and_access(dspace_row):
@@ -3781,6 +3926,8 @@ def update_record_from_dspace(pure_record, dspace_row, person_index, org_index, 
 
     # --- 5a. Embargo (dc.date.embargo / dc.description.embargo) > overwrite for repo version ---
     embargo_date, embargo_active, _, embargo_period = resolve_embargo_and_access(dspace_row)
+    # Repository licence (DSPACE_LICENSE_FIELDS) > overwrite for repo version; skipped if empty
+    license_uri = report_dspace_license(dspace_row, log_entry, pure_record.get("uuid"))
 
     # --- 5b. Publisher DOI (dc.identifier.doi) > add if blank ---
   
@@ -3838,13 +3985,14 @@ def update_record_from_dspace(pure_record, dspace_row, person_index, org_index, 
     # --- 5f. File Electronic Version (access + licence + manuscript type) ---
     # DSpace-linked record: the file is repository-sourced, so it gets the
     # same treatment as the repository DOI above (rule 1) -- access is
-    # embargo-aware, licence and version type are always set. Not
+    # embargo-aware, version type is always set, and the licence is the
+    # DSpace item's own (left as in Pure if DSpace has none). Not
     # DSpace-linked: rule 3 -- only ensure accessType is present (Pure's
     # existing value always wins, defaulted to "Unknown" only if missing);
     # licence/version-type/embargo are left exactly as Pure already has them.
     if record_has_dspace_link(pure_record, dspace_row):
         for file_ev in existing_file_evs:
-            apply_repository_access_license_version(file_ev, embargo_active, embargo_period)
+            apply_repository_access_license_version(file_ev, embargo_active, embargo_period, license_uri)
     else:
         for file_ev in existing_file_evs:
             ensure_default_access_type(file_ev)
@@ -4382,6 +4530,8 @@ def create_new_record_from_dspace(dspace_row, person_index, org_index, pub_index
     electronic_versions = []
     
     embargo_date, embargo_active, _, embargo_period = resolve_embargo_and_access(dspace_row)
+    # Repository licence (DSPACE_LICENSE_FIELDS); None = skipped (empty / not recognised)
+    license_uri = report_dspace_license(dspace_row, log_entry, None)
 
     uri_str = dspace_row.get("dc.identifier.uri", "").strip()
     if uri_str:
@@ -4389,8 +4539,9 @@ def create_new_record_from_dspace(dspace_row, person_index, org_index, pub_index
         
         # Add repository DOI first. Rule 1: this DOI only ever exists because
         # the institutional repository minted it for a DSpace item, so it's
-        # always repository-sourced -- access (embargo-aware), licence, and
-        # version type are always set, the same treatment a DSpace-linked
+        # always repository-sourced -- access (embargo-aware) and version type
+        # are always set, and the licence is the DSpace item's own (not set
+        # if DSpace has none) -- the same treatment a DSpace-linked
         # FileElectronicVersion gets in update_record_from_dspace. A brand-new
         # record has no deposited file yet, so there's no FileElectronicVersion
         # to handle here.
@@ -4400,7 +4551,7 @@ def create_new_record_from_dspace(dspace_row, person_index, org_index, pub_index
                 ev = build_electronic_version(doi=doi)
                 if ev:
                     electronic_versions.append(
-                        apply_repository_access_license_version(ev, embargo_active, embargo_period)
+                        apply_repository_access_license_version(ev, embargo_active, embargo_period, license_uri)
                     )
                     break  # only one repo DOI expected
     
@@ -4418,7 +4569,7 @@ def create_new_record_from_dspace(dspace_row, person_index, org_index, pub_index
                     ev = build_electronic_version(doi=publisher_doi)
                     if ev:
                         electronic_versions.insert(
-                            0, apply_repository_access_license_version(ev, embargo_active, embargo_period)
+                            0, apply_repository_access_license_version(ev, embargo_active, embargo_period, license_uri)
                         )
             else:
                 # Rule 2: not repository-sourced. Since this is a brand new
@@ -5138,6 +5289,16 @@ def main():
             writer.writerows(_unmatched_journals)
         print(f"✅ Unmatched journals saved to: {unmatched_journals_csv}")
 
+    # Licence issues CSV (DSpace licence not recognised, or conflicting values)
+    if _license_issues:
+        license_csv = os.path.join(OUTPUT_DIR, f"license_issues_{TODAY}.csv")
+        with open(license_csv, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=['dspace_uuid', 'handle', 'title', 'license_values',
+                                                   'pure_license', 'issue', 'pure_uuid'])
+            writer.writeheader()
+            writer.writerows(_license_issues)
+        print(f"✅ Licence issues saved to: {license_csv}")
+
     # Takeovers from the Duplicates collection CSV
     if _duplicate_takeovers:
         takeover_csv = os.path.join(OUTPUT_DIR, f"duplicate_takeovers_{TODAY}.csv")
@@ -5225,6 +5386,7 @@ def main():
     print(f"   Unmatched funders: {len(_unmatched_funders)}")
     print(f"   Unmatched publishers: {len(_unmatched_publishers)}")
     print(f"   Unmatched journals: {len(_unmatched_journals)}")
+    print(f"   Licence issues (not recognised / conflicting): {len(_license_issues)}")
     print(f"   DSpace UUID mismatches: {len(_dspace_uuid_mismatches)}")
     print(f"   Publisher DOI conflicts: {len(_publisher_doi_conflicts)}")
     print(f"   Double matches (Pure record belonging to another DSpace item): {len(_double_matches)}")

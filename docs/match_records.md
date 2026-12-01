@@ -125,6 +125,7 @@ The org config file is required and must be a JSON object with the following key
 | `journal_title` | Title of the journal found by the enrichment step (optional) — used for title matching |
 | `dc.identifier.issn` | ISSN(s) from DSpace (optional, multi-entry: `,`, `;` or ` ; ` separated) — used for ISSN matching |
 | `dc.identifier.journal` | Journal title from DSpace (optional, multi-entry) — used for title matching |
+| `dc.rights` / `dc.rights.license` / `dc.rights.uri` | Item licence (optional; values separated by `\|\|` or `;`) — mapped to a Pure licence on the repository electronic versions; see [Licences](#licences). Columns are set in `DSPACE_LICENSE_FIELDS` |
 | `dc.subject` | Semicolon-separated free-text keywords (optional) — added as a free-keywords group; see [Subject Keywords](#subject-keywords) |
 | `pdf_handle_paths` | Semicolon-separated PDF paths (optional). Only used to clean up HTML-entity-encoded filenames for logging — see [Filename Cleaning](#filename-cleaning); does not otherwise affect matching or field updates. |
 
@@ -255,13 +256,14 @@ Records whose DSpace UUID is the processed item's own are never reported.
 | `dc.contributor.funder` | `fundingDetails` | Add new funders |
 | `dc.date.issued` | `publicationStatuses[0].publicationDate` | Fill if blank |
 | `dc.identifier.doi` | `electronicVersions` (publisher version) | Each distinct DOI added once, if not already present in any form; values that aren't DOIs are skipped with a warning |
-| `dc.identifier.uri` (DOI `10.13025/*`) | `electronicVersions` (repository version) | Add if missing; access/licence/version-type always set — see [Electronic Versions & Links](#electronic-versions--links) |
+| `dc.identifier.uri` (DOI `10.13025/*`) | `electronicVersions` (repository version) | Add if missing; access and version type always set, licence from DSpace when it has one — see [Electronic Versions & Links](#electronic-versions--links) |
 | `dc.identifier.uri` (handle) | `links` | Set as repository handle link |
 | `dc.description.abstract` | `abstract` | Fill if blank |
 | `dc.description.sponsorship` | `fundingText` | Fill if blank |
 | `dc.title` + `dc.title.subtitle` | `title` + `subTitle` | Fill if blank; subtitle stripped from title if embedded (see below) |
 | `dc.language.iso` | `language` | Fill if blank |
 | `dc.date.embargo` | `accessType` / `embargoPeriod` on the repository electronic version | Always overwrite — see [Electronic Versions & Links](#electronic-versions--links) |
+| `dc.rights` (and `dc.rights.license`, `dc.rights.uri`) | `licenseType` on the repository electronic versions | Overwrite with the mapped Pure licence; skipped (Pure's licence kept) when empty or not recognised — see [Licences](#licences) |
 | `dc.subject` | `keywordGroups` (free keywords) | Add new keywords; existing ones are preserved, not overwritten — see [Subject Keywords](#subject-keywords) |
 | `dc.publisher` | `publisher` | Fill if blank (BookAnthology, ContributionToBookAnthology, OtherContribution, WorkingPaper, NonTextual types only) |
 | `journal_uuid` / ISSNs / journal titles | `journalAssociation.journal.uuid` | Fill if blank — `journal_uuid`, then ISSN, then title; see [Journal Matching](#journal-matching) |
@@ -489,7 +491,7 @@ If no DSpace contributor could be matched, Pure's contributors are still sent wh
 
 **Repository-sourced** — the repository DOI (`10.13025/*`) electronic version, and any `FileElectronicVersion` on a record that is linked to DSpace (an `identifiers` entry with `idSource: "DSpace"`, present already or added this run via the `uuid` column). Both get identical, always-overwritten treatment:
 - `accessType`: `open`, unless an active embargo is present (`dc.date.embargo` / `dc.description.embargo`), in which case `embargoed` with `embargoPeriod` set to the resolved end date.
-- `licenseType`: always `cc_by`.
+- `licenseType`: the DSpace item's own licence, mapped to the closest Pure licence — see [Licences](#licences). If the item's licence fields are empty, or the value isn't recognised, `licenseType` is **not touched**: Pure's existing licence is kept on updates, and none is set on new records.
 - `versionType`: always `authorsversion` ("Author accepted manuscript").
 
 A repository DOI only ever exists because the institutional repository minted it for a DSpace item, so it's treated as repository-sourced unconditionally — no DSpace-link check is applied to it (unlike the file version, which needs one, since a file could exist on a record that merely matched by title or DOI).
@@ -508,9 +510,44 @@ DOI links are removed from `links`; handles are kept. If DSpace and Pure have co
 - **Repository DOI:** exactly one per updated record (when one is known). Only `10.13025` DOIs are repository DOIs, whichever field they are in; any other DOI in `dc.identifier.doi` is a publisher DOI.
   - The DSpace item's repository DOI is the first `10.13025` DOI in `dc.identifier.uri`, otherwise the first in `dc.identifier.doi`. Pure's electronic version with that DOI is reused; otherwise one is created. Any other repository DOI on the record is removed.
   - If the DSpace item has no repository DOI, Pure's own is kept — unless the CSV shows it belongs to another DSpace item. If several remain, the first is kept and a manual-review warning is printed.
-  - The repository DOI always gets the repository metadata: access *Open* (or *Embargoed* with the period while a DSpace embargo is active), licence *CC BY*, version *Author accepted manuscript* — also when it is Pure's own.
+  - The repository DOI always gets the repository metadata: access *Open* (or *Embargoed* with the period while a DSpace embargo is active), the DSpace item's licence (when it has a recognised one — see [Licences](#licences)), version *Author accepted manuscript* — also when it is Pure's own. When the record is linked to a different DSpace item (`DSPACE_UUID_PREFERENCE = "pure"`) or taken over from a *Duplicates* item, the embargo and licence of the item whose identity the record keeps are used; if that item isn't in `DSPACE_CSV` or `DSPACE_LOOKUP_CSV`, the metadata is left as Pure has it.
 - **Handle links:** one link per handle. Pure copies that differ only in form (`http`/`https`, letter case, trailing slash, `handle.net` host) count as the same handle; the copy with the most metadata is kept.
 - `dc.identifier.doi` values that aren't DOIs (ISBNs, article numbers, web pages, `NA`, …) are **not** added as DOI electronic versions; a warning is printed instead.
+
+### Licences
+
+The repository licence is kept: the licence of the DSpace item is written to `licenseType` on the **repository-sourced** electronic versions only (the repository DOI, and file versions on DSpace-linked records — see above). Publisher DOI and other electronic versions keep Pure's licence, as before.
+
+**Where it is read.** The columns in `DSPACE_LICENSE_FIELDS` (top of the script), in this order: `dc.rights`, `dc.rights.license`, `dc.rights.uri`. Missing columns count as empty. A cell can hold several values, separated by `||` (DSpace's multi-value separator) or `;`. Every value is mapped; the first one that maps to a Pure licence is used.
+
+**How it is mapped.** Version numbers and places are dropped, since Pure has one classification per licence ("4.0", "3.0 IE", "Ireland", "International", "Universal"). Short forms, long forms and Creative Commons URLs are all recognised:
+
+| DSpace value (examples) | Pure licence | URI (`/dk/atira/pure/core/document/licenses/…`) |
+|---|---|---|
+| `CC BY`, `CC BY 4.0`, `Attribution 4.0 International`, `Attribution 4.0 International (CC BY 4.0)`, `Attribution 3.0 Ireland` | CC BY | `cc_by` |
+| `CC BY-NC`, `CC BY-NC 4.0`, `Attribution-NonCommercial 4.0 International` | CC BY-NC | `cc_by_nc` |
+| `CC BY-ND` | CC BY-ND | `cc_by_nd` |
+| `CC BY-SA`, `Attribution-ShareAlike 4.0 International`, `Attribution-ShareAlike 3.0 Ireland` | CC BY-SA | `cc_by_sa` |
+| `CC BY-NC-ND`, `CC BY-NC-ND 3.0 IE`, `CC BY-NC-ND 4.0`, `Attribution-NonCommercial-NoDerivatives 4.0 International`, `Attribution-NonCommercial-NoDerivs 3.0 Ireland` | CC BY-NC-ND | `cc_by_nc_nd` |
+| `CC BY-NC-SA 3.0` | CC BY-NC-SA | `cc_by_nc_sa` |
+| `CC0`, `CC0 1.0 Universal`, public domain, `…/publicdomain/zero/1.0/` | CC0 | `cc_public_domain` |
+| `GNU GPL` / `GNU LGPL` | GNU GPL / GNU LGPL | `gnu_gpl` / `gnu_lgpl` |
+| `https://creativecommons.org/licenses/by-nc-sa/4.0/` (any CC licence URL) | as its path says | e.g. `cc_by_nc_sa` |
+
+Case, hyphens and spacing don't matter ("Non-Commercial" = "NonCommercial", "NoDerivs" = "NoDerivatives"). A value counts as a Creative Commons licence only if it says so — it contains `CC`, `Creative Commons` or `Attribution` — so free text such as "Copyright held by the author" is not read as CC BY. A value combining NoDerivatives and ShareAlike is not a real CC licence and is not recognised. Pure's `Other` and `Unspecified` are never assigned.
+
+**When it can't be mapped.**
+
+| Case | Result |
+|---|---|
+| All licence fields empty | Skipped silently: `licenseType` left as Pure has it (not set on new records) |
+| Value not recognised (e.g. "All rights reserved") | Same as empty; warning in the processing log, `licenseUnmapped` in the status log, row in `license_issues_YYYY-MM-DD.csv` |
+| Several values that map to different licences (e.g. `CC BY\|\|CC BY-NC`) | The first is used; warning in the processing log, row in `license_issues_YYYY-MM-DD.csv` |
+| A recognised value alongside unrecognised text | The recognised one is used; nothing reported |
+
+Records set to CC BY by earlier versions of the script are corrected when DSpace has a licence for them; when it doesn't, they keep CC BY.
+
+`license_issues_YYYY-MM-DD.csv` columns: `dspace_uuid`, `handle`, `title`, `license_values`, `pure_license` (the licence used, empty if none), `issue`, `pure_uuid` (existing records only).
 
 ### DOI & Handle Normalisation
 
@@ -616,6 +653,7 @@ For `ContributionToJournal` **and** `ContributionToPeriodical` records (treated 
 ├── unmatched_funders_YYYY-MM-DD.csv
 ├── unmatched_publishers_YYYY-MM-DD.csv
 ├── unmatched_journals_YYYY-MM-DD.csv
+├── license_issues_YYYY-MM-DD.csv
 ├── dspace_uuid_mismatches_YYYY-MM-DD.csv
 ├── publisher_doi_conflicts_YYYY-MM-DD.csv
 ├── double_matches_YYYY-MM-DD.csv
@@ -635,6 +673,7 @@ For `ContributionToJournal` **and** `ContributionToPeriodical` records (treated 
 | `unmatched_funders.csv` | Funders not found in organization mapping |
 | `unmatched_publishers.csv` | Publishers not found in publisher mapping |
 | `unmatched_journals.csv` | Journal-type records for which no journal was found — see [Journal Matching](#journal-matching) |
+| `license_issues.csv` | DSpace licences that couldn't be mapped to a Pure licence, or whose values disagree — see [Licences](#licences) |
 | `dspace_uuid_mismatches.csv` | Records updated although they carry a different DSpace item's UUID — see [DSpace UUID mismatches](#dspace-uuid-mismatches) |
 | `publisher_doi_conflicts.csv` | Publisher DOI matches rejected because the DOI is on a different DSpace item with a different title: `dspace_uuid`, `handle`, `dspace_title`, `doi`, `pure_uuid`, `pure_title`, `pure_record_dspace_uuids` |
 
@@ -661,6 +700,7 @@ At the end of a run, the processing log shows:
    Unmatched funders: …
    Unmatched publishers: …
    Unmatched journals: …
+   Licence issues (not recognised / conflicting): …
    DSpace UUID mismatches: …
    Publisher DOI conflicts: …
    Double matches (Pure record belonging to another DSpace item): …
@@ -701,6 +741,8 @@ Additional fields appear only when relevant:
 | `journalCandidates` | Several journals qualified — all of their UUIDs |
 | `typeChangedToOther` | New record downgraded to `OtherContribution` (no journal found) |
 | `removedOrphanOrganizations` | Orphan record-level organisations removed — per list, the removed UUIDs |
+| `license` | The DSpace licence was mapped — the Pure licence used (e.g. `CC BY-NC-ND`) |
+| `licenseUnmapped` | The DSpace licence couldn't be mapped — the original values (licence not written) |
 | `unmatchedContributors` / `unmatchedFunders` | Contributors / funders that could not be matched |
 
 ---
@@ -720,6 +762,7 @@ Additional fields appear only when relevant:
 | Invalid internal org UUID | ✅ | ❌ | ❌ | `processing_log` warning; UUID checked against external orgs endpoint, moved or discarded |
 | No journal found (new record) | ✅ (as OtherContribution) | ❌ | ❌ | `processing_log` warning; `unmatched_journals.csv`; `typeChangedToOther` in `status_log` |
 | No journal found (existing record) | ✅ (type unchanged) | ❌ | ❌ | `processing_log` warning; `unmatched_journals.csv` |
+| DSpace licence not recognised / conflicting | ✅ (licence kept as in Pure / first one used) | ❌ | ❌ | `processing_log` warning; `license_issues.csv`; `licenseUnmapped` in `status_log` |
 | Updated record carries another DSpace item's UUID | ✅ | ❌ | ❌ | `processing_log` warning; `dspace_uuid_mismatches.csv` |
 | Orphan organisations removed | ✅ | ❌ | ❌ | `processing_log`; `removedOrphanOrganizations` in `status_log` |
 | Missing DSpace UUID | ✅ | ❌ | ❌ | `processing_log` warning; `identifiers` field omitted |
